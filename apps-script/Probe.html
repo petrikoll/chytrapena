@@ -1,0 +1,24 @@
+<!doctype html><html lang="cs"><meta charset="utf-8"><title>PUR TEST P0</title><h1>PUR TEST P0</h1><label>Testovací PDF <input id="file" type="file" accept="application/pdf"></label><button id="run">RPC test</button><button id="fail">Simulovat výpadek</button><pre id="out" aria-live="polite"></pre><a id="download" hidden download="roundtrip.pdf">Stáhnout vrácené PDF</a><hr><h2>Ověření rolí P7</h2>
+<button id="session">Ověřit identitu</button>
+<label>Entita <select id="entity"><option>Visits</option><option>Jobs</option><option>Customers</option><option>Messages</option></select></label>
+<label>ID záznamu <input id="recordId" maxlength="180"></label>
+<button id="list">Vypsat záznamy</button><button id="one">Načíst záznam</button>
+<label>ID PDF <input id="documentId" maxlength="180"></label><button id="pdf">Ověřit přístup k PDF</button>
+<pre id="roles" aria-live="polite"></pre><script>
+const out=document.getElementById('out'), link=document.getElementById('download'); let url;
+async function run(fail){try{link.hidden=true;if(url)URL.revokeObjectURL(url);const f=document.getElementById('file').files[0];if(!fail&&(!f||f.size>1048576))throw Error('Vyberte testovací PDF do 1 MiB');const a=f&&!fail?new Uint8Array(await f.arrayBuffer()):new Uint8Array();const bytes=btoa(Array.from(a,b=>String.fromCharCode(b)).join(''));const result=await new Promise((resolve,reject)=>google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).probe({bytes,fail}));const back=Uint8Array.from(atob(result.bytes),c=>c.charCodeAt(0));if(a.length!==back.length||a.some((b,i)=>b!==back[i]))throw Error('HASH_MISMATCH');url=URL.createObjectURL(new Blob([back],{type:'application/pdf'}));link.href=url;link.hidden=false;out.textContent=JSON.stringify({role:result.role,size:result.size,sha256:result.sha256,identical:true},null,2);}catch(e){out.textContent='Chyba: '+e.message;}}
+document.getElementById('run').onclick=()=>run(false);document.getElementById('fail').onclick=()=>run(true);
+const field=id=>document.getElementById(id);
+function check(operation,input){
+  const output=field('roles');output.textContent='Načítám…';
+  google.script.run.withSuccessHandler(result=>{
+    // Do not render PDF bytes, even for an authorized office user.
+    if(operation==='getDocument'&&result.ok)delete result.data.bytes;
+    output.textContent=JSON.stringify(result,null,2);
+  }).withFailureHandler(()=>{output.textContent='Testovací požadavek nebyl potvrzen.';}).rpc({operation,input});
+}
+field('session').onclick=()=>check('getSession',{});
+field('list').onclick=()=>check('listChanges',{entity:field('entity').value,limit:15});
+field('one').onclick=()=>check('getRecord',{entity:field('entity').value,id:field('recordId').value});
+field('pdf').onclick=()=>check('getDocument',{documentId:field('documentId').value});
+</script></html>
