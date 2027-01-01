@@ -13,7 +13,7 @@ function rows(sheet){
  return v[k[0]];
  }));
 }
-export async function runPilot({env,identity,sheetId,read,base}){
+export async function runPilot({env,identity,sheetId,read,base,view=false}){
  const environmentId=env.M7_TEST_ENVIRONMENT_ID;
  if(!pilotReady(env))return {ok:false,code:'PILOT_NOT_CONFIGURED'};
  if(identity?.email_verified!==true||typeof identity.email!=='string'||identity.email.trim().toLowerCase()!==(env.M7_TEST_EMAIL||'').trim().toLowerCase()||!identity.email.trim())return {ok:false,code:'ACCOUNT_NOT_ALLOWED'};
@@ -33,5 +33,14 @@ export async function runPilot({env,identity,sheetId,read,base}){
  })});
  const t=performance.now(), result=await rpc({operation:'listNavigation',input:{entities:names}});
  if(!result.ok)return {ok:false,code:result.error.code};
+ if(view){
+  const pages=result.data.pages;
+  const cap=(v,n=300)=>typeof v==='string'?v.slice(0,n):'';
+  const customers=pages.Customers.records.filter(r=>!r.deleted).map(r=>({id:r.id,name:cap((r.payload?.payload||r.payload)?.name),email:cap((r.payload?.payload||r.payload)?.email)}));
+  const threads=pages.Threads.records.filter(r=>!r.deleted&&r.payload?.purInquiry===true).map(r=>({id:r.id,customerId:r.customerId,subject:cap(r.payload.thread?.subject)}));
+  const threadIds=new Set(threads.map(t=>t.id));
+  const messages=pages.Messages.records.filter(r=>!r.deleted&&r.payload?.purInquiry===true&&threadIds.has(r.threadId)).map(r=>({id:r.id,threadId:r.threadId,subject:cap(r.payload.message?.subject),body:cap(r.payload.message?.body||r.payload.message?.text,16000)}));
+  return {ok:true,build:'M7-RENDER-03B5',elapsedMs:Math.round(performance.now()-t),customers,threads,messages,hasMore:names.some(n=>pages[n].nextCursor!==null)};
+ }
  return {ok:true,build:'M7-RENDER-03B4',testIdentityVerified:true,elapsedMs:Math.round(performance.now()-t),firstPages:Object.fromEntries(names.map(n=>[n,{records:result.data.pages[n].records.length,hasMore:result.data.pages[n].nextCursor!==null}]))};
 }

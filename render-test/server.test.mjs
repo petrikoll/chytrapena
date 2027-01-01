@@ -6,7 +6,7 @@ const grid=(kind)=>({spreadsheetId:kind==='id'?'wrong':env.M7_TEST_SHEET_ID,prop
 async function open(t,kind,extra={}){
  const paths=[];const server=createProbe({...env,...extra},async(u,o)=>{
   const url=new URL(u);paths.push({url,method:o.method});
-  if(url.pathname==='/token')return Response.json({access_token:'fake',scope:kind==='scope'?'openid email':'https'+':'+ '/'+'/'+ 'www.googleapis.com/auth/spreadsheets.readonly'});
+  if(url.pathname==='/token')return Response.json({access_token:'fake',expires_in:3600,scope:kind==='scope'?'openid email':'https'+':'+ '/'+'/'+ 'www.googleapis.com/auth/spreadsheets.readonly'});
   if(url.pathname.endsWith('/userinfo'))return Response.json({email_verified:true,email:kind==='account'?'other@example.test':env.M7_TEST_EMAIL});
   assert.equal(url.hostname,'sheets.googleapis.com');assert.equal(o.method,undefined);
   if(url.pathname.endsWith('/values/Customers!A1'))return Response.json({range:'Customers!A1',values:[['id']]});
@@ -24,3 +24,17 @@ async function auth(get,mode='pilot'){
 test('pilot checks Meta and emits aggregate only; callback is single use',async t=>{const {get,paths}=await open(t);const [p,h]=await auth(get);assert.equal((await get(p)).status,403);assert.equal(paths.length,0);const r=await get(p+'&sheetId=other&mode=benchmark',h);assert.equal(r.status,200);const text=await r.text();assert.ok(!text.includes('private-content'));const data=JSON.parse(text);assert.equal(data.testIdentityVerified,true);assert.deepEqual(data.firstPages.Customers,{records:1,hasMore:false});assert.equal(paths.length,3);assert.equal((await get(p,h)).status,403);});
 for(const [kind,code,calls] of [['id','FORBIDDEN',3],['meta','FORBIDDEN',3],['formula','VALIDATION',3],['spill','DRIVE_NOT_CONNECTED',3],['account','ACCOUNT_NOT_ALLOWED',2],['scope','READ_SCOPE_MISSING',1]])test(kind+' refused',async t=>{const {get,paths}=await open(t,kind);const [p,h]=await auth(get);const r=await get(p,h);assert.ok(r.status>=400);assert.deepEqual(await r.json(),{ok:false,code});assert.equal(paths.length,calls);});
 test('legacy one-cell read still works without new configuration',async t=>{const {get}=await open(t,undefined,{M7_TEST_ENVIRONMENT_ID:undefined}); assert.equal((await get('/auth/start?mode=pilot')).status,503); const [p,h]=await auth(get,'single'); const json=await (await get(p,h)).json();assert.equal(json.ok,true);assert.equal(json.range,'Customers!A1');});
+
+test('view needs session, denies overrides and writes, logout invalidates',async t=>{
+ const {get,paths}=await open(t);assert.equal((await get('/api/view')).status,401);
+ const [path,cookie]=await auth(get,'view');const r=await get(path,cookie);assert.equal(r.status,303);assert.equal(r.headers.get('location'),'/view');
+ const pair=r.headers.getSetCookie().find(v=>v.startsWith('__Host-m7view=')).split(';')[0];assert.ok(r.headers.getSetCookie().some(v=>v.includes('HttpOnly; Secure; SameSite=Lax')));
+ const headers={cookie:pair};assert.equal((await get('/api/view?sheetId=other',headers)).status,400);assert.equal(paths.length,2);
+ const view=await get('/view',headers);assert.match(await view.text(),/Čtecí pilot/);
+ const data=await get('/api/view',headers);assert.equal(data.status,200);assert.equal(data.headers.get('cache-control'),'no-store');const result=await data.json();assert.equal(result.build,'M7-RENDER-03B5');assert.deepEqual(result.customers,[{id:'C1',name:'private-content',email:''}]);assert.equal(paths.length,3);
+ const start=await get('/auth/start?mode=view');const origin=new URL(start.url).origin;
+ assert.equal((await fetch(origin+'/api/view',{method:'POST',headers})).status,405);
+ assert.equal((await fetch(origin+'/view/logout',{method:'POST',headers,redirect:'manual'})).status,403);
+ assert.equal((await fetch(origin+'/view/logout',{method:'POST',headers:{...headers,origin:env.RENDER_EXTERNAL_URL},redirect:'manual'})).status,303);
+ assert.equal((await get('/api/view',headers)).status,401);
+});
