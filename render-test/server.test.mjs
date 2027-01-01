@@ -61,3 +61,24 @@ test('A/B full records stay behind dedicated session and fixed TEST read-only co
  const data=await response.json();assert.equal(data.data.pages.Customers.records[0].payload.name,'private-content');assert.equal(data.data.pages.Customers.nextCursor,null);
  const record=await (await send({operation:'getRecord',input:{entity:'Customers',id:'C1'}},cookie)).json();assert.deepEqual(record.data.record,data.data.pages.Customers.records[0]);
 });
+
+
+test('hybrid permits TEST navigation only after a fresh signed proof',async t=>{
+ const {createHash,createHmac}=await import('node:crypto');
+ const origin='https://synthetic.onrender.com',parent='https://synthetic-script.googleusercontent.com',key='af'.repeat(32);
+ const {get,paths}=await open(t,undefined,{RENDER_EXTERNAL_URL:origin,M7_HYBRID_TEST_ENABLED:'true',M7_HYBRID_PARENT_ORIGIN:parent,M7_HYBRID_TEST_KEY:key});
+ const base=new URL((await get('/healthz')).url).origin;
+ const [path,headers]=await auth(get,'hybrid');const oauth=await get(path,headers);assert.equal(oauth.headers.get('location'),'/hybrid');
+ const cookie=oauth.headers.getSetCookie().find(v=>v.startsWith('__Host-m7hybrid=')).split(';')[0];
+ const page=await get('/hybrid',{cookie});assert.equal(page.status,200);assert.match(await page.text(),/synthetic-script.googleusercontent.com/);
+ const post=(n,body,source=origin)=>fetch(base+'/api/hybrid/'+n,{method:'POST',headers:{origin:source,cookie,'content-type':'application/json'},body:JSON.stringify(body)});
+ const cmd={operation:'listNavigation',input:{entities:['Customers','Threads','Messages']}};
+ const before=paths.length;assert.equal((await post('read',cmd)).status,403);assert.equal((await post('challenge',{},parent)).status,403);assert.equal(paths.length,before);
+ const {nonce}=await (await post('challenge',{})).json();const sha=x=>createHash('sha256').update(x).digest('hex');
+ const iat=Math.floor(Date.now()/1000);const b=Buffer.from(JSON.stringify({v:1,aud:origin,nonce,iat,exp:iat+30,env:env.M7_TEST_ENVIRONMENT_ID,account:sha(env.M7_TEST_EMAIL),book:sha(env.M7_TEST_SHEET_ID)})).toString('base64url');
+ const proof=b+'.'+createHmac('sha256',key).update('M7-0402.'+b).digest('base64url');
+ assert.equal((await post('link',{proof})).status,200);assert.equal((await post('link',{proof})).status,403);
+ assert.equal((await post('read',{operation:'saveBatch',input:{}})).status,400);assert.equal((await post('read',{operation:'listChanges',input:{entity:'Jobs'}})).status,422);assert.equal(paths.length,before);
+ const reply=await (await post('read',cmd)).json();assert.equal(reply.data.pages.Customers.records[0].payload.name,'private-content');assert.equal(paths.length,before+1);
+});
+test('hybrid is disabled by default',async t=>{const {get,paths}=await open(t);assert.equal((await get('/hybrid')).status,503);assert.equal((await get('/auth/start?mode=hybrid')).status,503);assert.equal(paths.length,0);});
