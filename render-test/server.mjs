@@ -4,11 +4,19 @@ import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import {pathToFileURL} from 'node:url';
 import {benchmark} from './benchmark.mjs';
-import {pilotReady,runPilot} from './pilot.mjs';
+import {pilotReady,runPilot,verifiedRpc} from './pilot.mjs';
 const https='https'+':'+'/'+'/';
 const scope=https+'www.googleapis.com/auth/spreadsheets.readonly';
 const cookie=(v,age)=>'__Host-m7state='+v+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age='+age;
 const viewHtml=readFileSync(new URL('./view.html',import.meta.url),'utf8');
+const abHtml=readFileSync(new URL('./mail-ab.html',import.meta.url),'utf8');
+function renderAB(environmentId){
+ const close='</script>', start=abHtml.indexOf('<script>/*! pdfmake'), end=abHtml.indexOf(close,start), font=abHtml.indexOf('<script>var vfs = {',end+close.length), stop=abHtml.indexOf(close,font);
+ if(start<0||end<0||font<0||stop<0||abHtml.slice(end+close.length,font).trim())throw Error('Invalid A/B HTML');
+ return (abHtml.slice(0,start)+'<script>window.PURPerf02DeferredPdf=true;</script>'+abHtml.slice(stop+close.length))
+ .replace('<?= purM7Config ?>',JSON.stringify({environmentId,transport:'render'}))
+ .replace('<script id="purPerf0301">','<script>window.PURPerf0301Test=true;</script><script id="purPerf0301">');
+}
 const viewJs=readFileSync(new URL('./view.js',import.meta.url),'utf8');
 const viewCookie=(v,age)=>'__Host-m7view='+v+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age='+age;
 const random=()=>randomBytes(32).toString('base64url');
@@ -32,7 +40,31 @@ export function createProbe(env=process.env,request=globalThis.fetch){
    if(req.headers.origin!==origin)return error(403,'FORBIDDEN');
    sessions.delete(sessionId);res.setHeader('Set-Cookie',viewCookie('',0));res.writeHead(303,{Location:'/'});return res.end();
   }
-  if(req.method!=='GET')return error(405,'METHOD_NOT_ALLOWED');
+  if(u.pathname==='/api/mail-ab'){
+     const deny=(status,code)=>send(status,{ok:false,error:{code,message:'Čtení M7 TEST nebylo potvrzeno.',retryable:code==='RETRYABLE'}});
+     if(req.method!=='POST')return deny(405,'METHOD_NOT_ALLOWED');
+     if(!signedIn||session.mode!=='mail-ab')return deny(401,'UNAUTHENTICATED');
+     if(u.search||req.headers.origin!==origin||req.headers['content-type']!=='application/json')return deny(403,'FORBIDDEN');
+     if(session.abBusy>=4)return deny(429,'RETRYABLE');
+     session.abBusy++;
+     try{
+      let body='';req.setEncoding('utf8');
+      for await (const chunk of req){body+=chunk;if(body.length>8192){deny(413,'VALIDATION');return;}}
+      let input;try{input=JSON.parse(body);}catch{return deny(400,'VALIDATION');}
+      if(!['getSession','listNavigation','listChanges','getRecord'].includes(input?.operation))return deny(400,'VALIDATION');
+      const rpc=verifiedRpc({env,identity:session.identity,sheetId:id,read:u=>read(u,{headers:{Authorization:'Bearer '+session.token}}),base});
+      const result=await rpc(input);
+      if(sessions.get(sessionId)!==session||session.expires<=Date.now())return deny(401,'UNAUTHENTICATED');
+      return send(result.ok?200:422,result);
+     }catch{return deny(502,'RETRYABLE');}finally{session.abBusy--;}
+    }
+    if(req.method==='GET'&&u.pathname==='/mail-ab'){
+     if(!signedIn||session.mode!=='mail-ab'){res.writeHead(303,{Location:'/auth/start?mode=mail-ab'});return res.end();}
+     if(!pilotReady(env))return error(503,'PILOT_NOT_CONFIGURED');
+     res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self' 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+     try{return send(200,renderAB(env.M7_TEST_ENVIRONMENT_ID),'text/html; charset=utf-8');}catch{return error(500,'AB_HTML_INVALID');}
+    }
+    if(req.method!=='GET')return error(405,'METHOD_NOT_ALLOWED');
   if(u.pathname==='/view.js')return send(200,viewJs,'text/javascript; charset=utf-8');
   if(u.pathname==='/view'){
    if(!signedIn){res.writeHead(303,{Location:'/auth/start?mode=view'});return res.end();}
@@ -46,12 +78,12 @@ export function createProbe(env=process.env,request=globalThis.fetch){
    try{const r=await session.inFlight;if(sessions.get(sessionId)!==session||session.expires<=Date.now())return error(401,'UNAUTHENTICATED');return send(r.ok?200:r.code==='FORBIDDEN'?403:422,r);}catch{return error(502,'SHEETS_FAILED');}
   }
   if(u.pathname==='/healthz')return send(200,{ok:true,configured:ready});
-  if(u.pathname==='/')return send(200,'<!doctype html><html lang="cs"><meta charset="utf-8"><title>M7 TEST</title><h1>M7 TEST</h1>'+(ready?'<p><a href="/auth/start">Test jedné buňky</a></p><p><a href="/auth/start?mode=benchmark">Přihlásit se a spustit 20 měření</a></p>'+(pilotReady(env)?'<p><a href="/auth/start?mode=pilot">Ověřit čtení M7 TEST (03B.4)</a></p><p><a href="/view">Otevřít Poštu a Zákazníky (03B.5)</a></p>':'<p>03B.4 čeká na M7_TEST_ENVIRONMENT_ID.</p>'):'<p>Čeká na nastavení Google OAuth a TEST tabulky.</p>'),'text/html; charset=utf-8');
+  if(u.pathname==='/')return send(200,'<!doctype html><html lang="cs"><meta charset="utf-8"><title>M7 TEST</title><h1>M7 TEST</h1>'+(ready?'<p><a href="/auth/start">Test jedné buňky</a></p><p><a href="/auth/start?mode=benchmark">Přihlásit se a spustit 20 měření</a></p>'+(pilotReady(env)?'<p><a href="/auth/start?mode=pilot">Ověřit čtení M7 TEST (03B.4)</a></p><p><a href="/view">Otevřít Poštu a Zákazníky (03B.5)</a></p><p><a href="/mail-ab">Plná Pošta M7 (A/B · Render)</a></p>':'<p>03B.4 čeká na M7_TEST_ENVIRONMENT_ID.</p>'):'<p>Čeká na nastavení Google OAuth a TEST tabulky.</p>'),'text/html; charset=utf-8');
   if(!['/auth/start','/oauth/callback'].includes(u.pathname))return error(404,'NOT_FOUND');
   if(!ready)return error(503,'NOT_CONFIGURED');
   if(u.pathname==='/auth/start'){
-   const mode=u.searchParams.get('mode')||'single';if(!['single','benchmark','pilot','view'].includes(mode))return error(400,'BAD_REQUEST');
-   if(['pilot','view'].includes(mode)&&!pilotReady(env))return error(503,'PILOT_NOT_CONFIGURED');
+   const mode=u.searchParams.get('mode')||'single';if(!['single','benchmark','pilot','view','mail-ab'].includes(mode))return error(400,'BAD_REQUEST');
+   if(['pilot','view','mail-ab'].includes(mode)&&!pilotReady(env))return error(503,'PILOT_NOT_CONFIGURED');
    const now=Date.now();for(const [k,v] of pending)if(v.expires<=now)pending.delete(k);if(pending.size>=256)return error(429,'TRY_LATER');
    const state=random(),verifier=random();pending.set(state,{verifier,mode,expires:now+300000});
    const q=new URLSearchParams({client_id:clientId,redirect_uri:callback,response_type:'code',scope:'openid email '+scope,access_type:'online',prompt:'select_account',state,code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256'});
@@ -67,13 +99,13 @@ export function createProbe(env=process.env,request=globalThis.fetch){
    const headers={Authorization:'Bearer '+token.access_token}; phase='IDENTITY';
    const identity=await read(https+'openidconnect.googleapis.com/v1/userinfo',{headers});
    if(identity.email_verified!==true||typeof identity.email!=='string'||identity.email.trim().toLowerCase()!==email)return error(403,'ACCOUNT_NOT_ALLOWED');
-   if(entry.mode==='view'){
+   if(['view','mail-ab'].includes(entry.mode)){
     const ttl=Math.min(600,Math.floor(Number(token.expires_in)||0)-15);if(ttl<1)return error(502,'TOKEN_EXPIRY_INVALID');
     for(const [k,v] of sessions)if(v.expires<=Date.now())sessions.delete(k);
     if(sessions.size>=64&&!sessions.has(sessionId))return error(429,'TRY_LATER');
     sessions.delete(sessionId);
-    const key=random();sessions.set(key,{identity,token:token.access_token,expires:Date.now()+ttl*1000,inFlight:null});
-    res.setHeader('Set-Cookie',[cookie('',0),viewCookie(key,ttl)]);res.writeHead(303,{Location:'/view'});return res.end();
+    const key=random();sessions.set(key,{identity,token:token.access_token,expires:Date.now()+ttl*1000,inFlight:null,mode:entry.mode,abBusy:0});
+    res.setHeader('Set-Cookie',[cookie('',0),viewCookie(key,ttl)]);res.writeHead(303,{Location:entry.mode==='mail-ab'?'/mail-ab':'/view'});return res.end();
    }
    phase='SHEETS';const googleRead=u=>read(u,{headers});
    if(entry.mode==='pilot'){const r=await runPilot({env,identity,sheetId:id,read:googleRead,base});return send(r.ok?200:r.code==='FORBIDDEN'?403:422,r);}

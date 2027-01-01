@@ -13,12 +13,12 @@ function rows(sheet){
  return v[k[0]];
  }));
 }
-export async function runPilot({env,identity,sheetId,read,base,view=false}){
+export function verifiedRpc({env,identity,sheetId,read,base}){
  const environmentId=env.M7_TEST_ENVIRONMENT_ID;
- if(!pilotReady(env))return {ok:false,code:'PILOT_NOT_CONFIGURED'};
- if(identity?.email_verified!==true||typeof identity.email!=='string'||identity.email.trim().toLowerCase()!==(env.M7_TEST_EMAIL||'').trim().toLowerCase()||!identity.email.trim())return {ok:false,code:'ACCOUNT_NOT_ALLOWED'};
- if(!/^[A-Za-z0-9_-]{20,150}$/.test(sheetId)||sheetId!==(env.M7_TEST_SHEET_ID||'').trim())return {ok:false,code:'FORBIDDEN'};
- const rpc=adapter.createReadAdapter({environmentId,authenticate:async()=>({id:'m7-test-owner',role:'office',environmentId}),withVerifiedStore:async(_actor,fn)=>fn({
+ if(!pilotReady(env))throw fault('PILOT_NOT_CONFIGURED','Čtení M7 TEST není povoleno.');
+ if(identity?.email_verified!==true||typeof identity.email!=='string'||identity.email.trim().toLowerCase()!==(env.M7_TEST_EMAIL||'').trim().toLowerCase()||!identity.email.trim())throw fault('ACCOUNT_NOT_ALLOWED','Čtení M7 TEST není povoleno.');
+ if(!/^[A-Za-z0-9_-]{20,150}$/.test(sheetId)||sheetId!==(env.M7_TEST_SHEET_ID||'').trim())throw fault('FORBIDDEN','Čtení M7 TEST není povoleno.');
+ return adapter.createReadAdapter({environmentId,authenticate:async()=>({id:'m7-test-owner',role:'office',environmentId}),withVerifiedStore:async(_actor,fn)=>fn({
   readGrid:async requested=>{
    const q=new URLSearchParams({fields:'spreadsheetId,properties(title),sheets(properties(title),data(startRow,startColumn,rowData(values(userEnteredValue))) )'.replaceAll(' ', '')});
    for(const n of ['Meta',...requested])q.append('ranges',"'"+n+"'");
@@ -31,6 +31,10 @@ export async function runPilot({env,identity,sheetId,read,base,view=false}){
   },
   readVerifiedSnapshot:async()=>{throw fault('DRIVE_NOT_CONNECTED','Čtení snapshotů Drive není v této sondě povolené.');}
  })});
+}
+export async function runPilot(options){
+ const {view=false}=options;
+ let rpc;try{rpc=verifiedRpc(options);}catch(e){return {ok:false,code:e.rpcCode||'FORBIDDEN'};}
  const t=performance.now(), result=await rpc({operation:'listNavigation',input:{entities:names}});
  if(!result.ok)return {ok:false,code:result.error.code};
  if(view){

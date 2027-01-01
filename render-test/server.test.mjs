@@ -11,7 +11,7 @@ async function open(t,kind,extra={}){
   assert.equal(url.hostname,'sheets.googleapis.com');assert.equal(o.method,undefined);
   if(url.pathname.endsWith('/values/Customers!A1'))return Response.json({range:'Customers!A1',values:[['id']]});
   assert.equal(url.pathname,'/v4/spreadsheets/'+env.M7_TEST_SHEET_ID);
-  assert.deepEqual(url.searchParams.getAll('ranges'),Object.keys(spec).map(x=>"'"+x+"'"));return Response.json(grid(kind));
+  const names=url.searchParams.getAll('ranges').map(x=>x.replaceAll("'",''));assert.equal(names[0],'Meta');assert.ok(names.every(n=>Object.hasOwn(spec,n)));const sheet=grid(kind);sheet.sheets=names.map(name=>sheet.sheets.find(x=>x.properties.title===name));return Response.json(sheet);
  });
  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
  const get=(path,headers)=>fetch('http'+':'+ '/'+'/'+ '127.0.0.1:'+server.address().port+path,{headers,redirect:'manual'});
@@ -37,4 +37,27 @@ test('view needs session, denies overrides and writes, logout invalidates',async
  assert.equal((await fetch(origin+'/view/logout',{method:'POST',headers,redirect:'manual'})).status,403);
  assert.equal((await fetch(origin+'/view/logout',{method:'POST',headers:{...headers,origin:env.RENDER_EXTERNAL_URL},redirect:'manual'})).status,303);
  assert.equal((await get('/api/view',headers)).status,401);
+});
+
+test('A/B full records stay behind dedicated session and fixed TEST read-only contract',async t=>{
+ const {get,paths}=await open(t);
+ const origin=new URL((await get('/healthz')).url).origin;
+ const send=(body,cookie,source=env.RENDER_EXTERNAL_URL)=>fetch(origin+'/api/mail-ab',{method:'POST',headers:{origin:source,'content-type':'application/json',...(cookie?{cookie}:{})},body:JSON.stringify(body)});
+ const list={operation:'listNavigation',input:{entities:['Customers','Threads','Messages']}};
+ assert.equal((await send(list)).status,401);
+ assert.match((await get('/mail-ab')).headers.get('location'),/mode=mail-ab/);
+ const login=async mode=>{const [path,headers]=await auth(get,mode);const a=await get(path,headers);assert.equal(a.status,303);return a.headers.getSetCookie().find(v=>v.startsWith('__Host-m7view=')).split(';')[0];};
+ const other=await login('view');assert.equal((await send(list,other)).status,401);
+ const cookie=await login('mail-ab');
+ const page=await get('/mail-ab',{cookie});assert.equal(page.status,200);assert.match(await page.text(),/"transport":"render"/);
+ const before=paths.length;
+ assert.equal((await send(list,cookie,'https://other.test')).status,403);
+ assert.equal((await send({operation:'saveBatch'},cookie)).status,400);
+ assert.equal((await send({operation:'listChanges',input:{entity:'Jobs'}},cookie)).status,422);
+ assert.equal((await send({...list,binding:{role:'admin'}},cookie)).status,422);
+ assert.equal(paths.length,before);
+ const session=await (await send({operation:'getSession'},cookie)).json();assert.equal(session.data.environmentId,'TEST-parity');
+ const response=await send(list,cookie);assert.equal(response.status,200);assert.equal(response.headers.get('cache-control'),'no-store');
+ const data=await response.json();assert.equal(data.data.pages.Customers.records[0].payload.name,'private-content');assert.equal(data.data.pages.Customers.nextCursor,null);
+ const record=await (await send({operation:'getRecord',input:{entity:'Customers',id:'C1'}},cookie)).json();assert.deepEqual(record.data.record,data.data.pages.Customers.records[0]);
 });
